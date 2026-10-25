@@ -44,60 +44,28 @@ private func makeDynamicIsland(context: ActivityViewContext<GlucoseLiveActivityA
 
 // MARK: - Live Activity widget
 
-/// Single widget for all supported OS versions.
-/// - iOS 18+: enables supplemental `.small` family and routes via `LockScreenFamilyAdaptiveView`.
-/// - iOS 16.1–17.x: uses the regular lock screen view.
-@available(iOSApplicationExtension 16.1, *)
+/// Single widget for the Live Activity. Enables the supplemental `.small` family
+/// (CarPlay Dashboard / Watch Smart Stack) and routes the lock screen layout via
+/// `LockScreenFamilyAdaptiveView`.
 struct LoopFollowLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
-        if #available(iOSApplicationExtension 18.0, *) {
-            return ActivityConfiguration(for: GlucoseLiveActivityAttributes.self) { context in
-                LockScreenFamilyAdaptiveView(state: context.state)
-                    .id(context.state.seq)
-                    .background(
-                        LALivenessMarker(
-                            seq: context.state.seq,
-                            producedAt: context.state.producedAt
-                        )
+        ActivityConfiguration(for: GlucoseLiveActivityAttributes.self) { context in
+            LockScreenFamilyAdaptiveView(state: context.state,
+                                         hubStopped: context.isStale && context.state.reason == "hub")
+                .id(context.state.seq)
+                .background(
+                    LALivenessMarker(
+                        seq: context.state.seq,
+                        producedAt: context.state.producedAt
                     )
-                    .activitySystemActionForegroundColor(.white)
-                    .applyActivityContentMarginsFixIfAvailable()
-                    .widgetURL(URL(string: "\(AppGroupID.urlScheme)://la-tap")!)
-            } dynamicIsland: { context in
-                makeDynamicIsland(context: context)
-            }
-            .supplementalActivityFamilies([.small])
-        } else {
-            return ActivityConfiguration(for: GlucoseLiveActivityAttributes.self) { context in
-                LockScreenLiveActivityView(state: context.state)
-                    .id(context.state.seq)
-                    .background(
-                        LALivenessMarker(
-                            seq: context.state.seq,
-                            producedAt: context.state.producedAt
-                        )
-                    )
-                    .activitySystemActionForegroundColor(.white)
-                    .activityBackgroundTint(LAColors.backgroundTint(for: context.state.snapshot))
-                    .applyActivityContentMarginsFixIfAvailable()
-                    .widgetURL(URL(string: "\(AppGroupID.urlScheme)://la-tap")!)
-            } dynamicIsland: { context in
-                makeDynamicIsland(context: context)
-            }
+                )
+                .activitySystemActionForegroundColor(.white)
+                .contentMargins(.all, 0)
+                .widgetURL(URL(string: "\(AppGroupID.urlScheme)://la-tap")!)
+        } dynamicIsland: { context in
+            makeDynamicIsland(context: context)
         }
-    }
-}
-
-// MARK: - Live Activity content margins helper
-
-private extension View {
-    @ViewBuilder
-    func applyActivityContentMarginsFixIfAvailable() -> some View {
-        if #available(iOS 17.0, *) {
-            contentMargins(Edge.Set.all, 0)
-        } else {
-            self
-        }
+        .supplementalActivityFamilies([.small])
     }
 }
 
@@ -106,18 +74,22 @@ private extension View {
 /// Reads the activityFamily environment value and routes to the appropriate layout.
 /// - `.small` → CarPlay Dashboard & Watch Smart Stack
 /// - everything else → full lock screen layout
-@available(iOS 18.0, *)
 private struct LockScreenFamilyAdaptiveView: View {
     let state: GlucoseLiveActivityAttributes.ContentState
+    /// The last update came from LF Hub and the activity is past its stale date,
+    /// which the hub sets 15 minutes after each update: the hub has stopped sending.
+    let hubStopped: Bool
 
     @Environment(\.activityFamily) private var activityFamily
 
     var body: some View {
         if activityFamily == .small {
             SmallFamilyView(snapshot: state.snapshot)
+                .overlay(alignment: .bottom) { if hubStopped { NotUpdatingBadge(compact: true) } }
                 .activityBackgroundTint(Color.black.opacity(0.25))
         } else {
             LockScreenLiveActivityView(state: state)
+                .overlay(alignment: .bottom) { if hubStopped { NotUpdatingBadge(compact: false).padding(.bottom, 4) } }
                 .activityBackgroundTint(LAColors.backgroundTint(for: state.snapshot))
         }
     }
@@ -125,7 +97,6 @@ private struct LockScreenFamilyAdaptiveView: View {
 
 // MARK: - Small family view (CarPlay Dashboard + Watch Smart Stack)
 
-@available(iOS 18.0, *)
 private struct SmallFamilyView: View {
     let snapshot: GlucoseSnapshot
 
@@ -249,8 +220,7 @@ private struct LockScreenLiveActivityView: View {
                         .foregroundStyle(.white.opacity(0.80))
                         .lineLimit(1)
                 }
-                .frame(minWidth: 160, maxWidth: 184, alignment: .leading)
-                .layoutPriority(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Rectangle()
                     .fill(Color.white.opacity(0.20))
@@ -268,6 +238,18 @@ private struct LockScreenLiveActivityView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+
+            ActiveAdjustmentsView(snapshot: s)
+
+            if let sensorState = s.cgmSensorState {
+                Text("CGM: \(sensorState)")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
 
             Text(LAAppGroupSettings.showDisplayName()
@@ -293,10 +275,22 @@ private struct LockScreenLiveActivityView: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color(uiColor: UIColor.systemRed).opacity(0.85))
 
-                        Text("Not Looping")
-                            .font(.system(size: 20, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
-                            .tracking(1.5)
+                        VStack(spacing: 4) {
+                            Text("Not Looping")
+                                .font(.system(size: 20, weight: .heavy, design: .rounded))
+                                .foregroundStyle(.white)
+                                .tracking(1.5)
+
+                            if let sensorState = state.snapshot.cgmSensorState {
+                                Text("CGM: \(sensorState)")
+                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.8)
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(.horizontal, 12)
                     }
                 }
             }
@@ -312,6 +306,20 @@ private struct LockScreenLiveActivityView: View {
             }
             .opacity(state.snapshot.showRenewalOverlay ? 1 : 0)
         )
+    }
+}
+
+/// Shown once an activity LF Hub updates is past its stale date: no update arrived in time.
+private struct NotUpdatingBadge: View {
+    let compact: Bool
+
+    var body: some View {
+        Text(compact ? "Not updating" : "Not updating — open LoopFollow")
+            .font(.system(size: compact ? 10 : 12, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color(uiColor: UIColor.systemRed).opacity(0.9)))
     }
 }
 
@@ -355,7 +363,7 @@ private struct MetricBlock: View {
                 .allowsTightening(true)
                 .layoutPriority(1)
         }
-        .frame(width: 72, alignment: .leading)
+        .frame(maxWidth: 72, alignment: .leading)
     }
 }
 
@@ -393,10 +401,88 @@ private struct SlotView: View {
     var body: some View {
         if option == .none {
             Color.clear
-                .frame(width: 72, height: 36)
+                .frame(maxWidth: 72, minHeight: 36, maxHeight: 36)
         } else {
             MetricBlock(label: option.gridLabel, value: slotFormattedValue(option: option, snapshot: snapshot))
         }
+    }
+}
+
+/// Conditional row showing the active override and/or temp target with a
+/// self-ticking countdown. Shared by the lock screen card and the expanded
+/// Dynamic Island bottom region; renders nothing when neither is active.
+private struct ActiveAdjustmentsView: View {
+    let snapshot: GlucoseSnapshot
+
+    /// Above this remaining time the ticker is skipped (name/value only) —
+    /// a multi-hour or multi-day countdown reads poorly in the compact row.
+    private static let tickerMaxRemaining: TimeInterval = 2 * 3600
+
+    // Ends already in the past are stale data waiting for the next refresh —
+    // drop them rather than render a dead 0:00 timer.
+    private var overrideEnd: Date? {
+        guard let t = snapshot.overrideEndAt, t > Date().timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: t)
+    }
+
+    private var tempTargetEnd: Date? {
+        guard let t = snapshot.tempTargetEndAt, t > Date().timeIntervalSince1970 else { return nil }
+        return Date(timeIntervalSince1970: t)
+    }
+
+    /// nil end with a non-nil name means indefinite — keep showing the name;
+    /// a timed override whose end has passed is hidden entirely.
+    private var overrideName: String? {
+        guard let name = snapshot.override else { return nil }
+        if snapshot.overrideEndAt != nil, overrideEnd == nil { return nil }
+        return name
+    }
+
+    private var tempTargetText: String? {
+        guard tempTargetEnd != nil else { return nil }
+        return LAFormat.tempTargetValue(snapshot)
+    }
+
+    var body: some View {
+        if overrideName != nil || tempTargetText != nil {
+            HStack(spacing: 5) {
+                Text("⏱")
+                    .font(.system(size: 11))
+                if let name = overrideName {
+                    Text(name)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .layoutPriority(1)
+                    if let end = overrideEnd, end.timeIntervalSinceNow <= Self.tickerMaxRemaining {
+                        countdown(to: end)
+                    }
+                }
+                if overrideName != nil, tempTargetText != nil {
+                    Text("·")
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                if let tt = tempTargetText, let end = tempTargetEnd {
+                    Text("TT \(tt)")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    if end.timeIntervalSinceNow <= Self.tickerMaxRemaining {
+                        countdown(to: end)
+                    }
+                }
+            }
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.white.opacity(0.85))
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    @ViewBuilder
+    private func countdown(to end: Date) -> some View {
+        // Text(timerInterval:) claims flexible width; cap it so the row stays centered.
+        Text(timerInterval: Date() ... end, countsDown: true)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: end.timeIntervalSinceNow >= 3600 ? 62 : 46, alignment: .leading)
     }
 }
 
@@ -462,19 +548,37 @@ private struct DynamicIslandTrailingView: View {
 private struct DynamicIslandBottomView: View {
     let snapshot: GlucoseSnapshot
 
-    var body: some View {
-        if snapshot.isNotLooping {
-            Text("Loop has not reported in 15+ minutes")
+    @ViewBuilder
+    private var sensorStateText: some View {
+        if let sensorState = snapshot.cgmSensorState {
+            Text("CGM: \(sensorState)")
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
+        }
+    }
+
+    var body: some View {
+        if snapshot.isNotLooping {
+            VStack(spacing: 2) {
+                Text("Loop has not reported in 15+ minutes")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                sensorStateText
+            }
         } else {
-            Text("Updated at: \(LAFormat.updated(snapshot))")
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+            VStack(spacing: 2) {
+                ActiveAdjustmentsView(snapshot: snapshot)
+                sensorStateText
+                Text("Updated at: \(LAFormat.updated(snapshot))")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
         }
     }
 }
@@ -688,6 +792,11 @@ private enum LAFormat {
         s.override ?? "—"
     }
 
+    static func tempTargetValue(_ s: GlucoseSnapshot) -> String? {
+        guard let tt = s.tempTargetMgdl, tt > 0 else { return nil }
+        return formatGlucoseValue(tt, unit: s.unit)
+    }
+
     static func profileName(_ s: GlucoseSnapshot) -> String {
         s.profileName ?? "—"
     }
@@ -726,12 +835,12 @@ private enum LAColors {
         let low = t.low
         let high = t.high
 
-        if mgdl < low {
-            let raw = 0.48 + (0.85 - 0.48) * ((low - mgdl) / (low - 54.0))
+        if mgdl <= low {
+            let raw = 0.48 + (0.85 - 0.48) * ((low - mgdl) / max(low - 54.0, 1))
             let opacity = min(max(raw, 0.48), 0.85)
             return Color(uiColor: UIColor.systemRed).opacity(opacity)
-        } else if mgdl > high {
-            let raw = 0.44 + (0.85 - 0.44) * ((mgdl - high) / (324.0 - high))
+        } else if mgdl >= high {
+            let raw = 0.44 + (0.85 - 0.44) * ((mgdl - high) / max(324.0 - high, 1))
             let opacity = min(max(raw, 0.44), 0.85)
             return Color(uiColor: UIColor.systemOrange).opacity(opacity)
         } else {
@@ -745,9 +854,9 @@ private enum LAColors {
         let low = t.low
         let high = t.high
 
-        if mgdl < low {
+        if mgdl <= low {
             return Color(uiColor: UIColor.systemRed)
-        } else if mgdl > high {
+        } else if mgdl >= high {
             return Color(uiColor: UIColor.systemOrange)
         } else {
             return Color(uiColor: UIColor.systemGreen)

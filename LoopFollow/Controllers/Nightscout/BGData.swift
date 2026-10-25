@@ -2,7 +2,6 @@
 // BGData.swift
 
 import Foundation
-import UIKit
 
 extension MainViewController {
     /// Number of days of BG history to request from the source. One extra day is
@@ -22,6 +21,7 @@ extension MainViewController {
         dexShare?.fetchData(count) { err, result in
             if let error = err {
                 LogManager.shared.log(category: .dexcom, message: "Error fetching Dexcom data: \(error.localizedDescription)", limitIdentifier: "Error fetching Dexcom data")
+                BannerManager.shared.reportDexcomFailure(error, nightscoutFallback: IsNightscoutEnabled())
                 self.webLoadNSBGData()
                 return
             }
@@ -31,6 +31,8 @@ extension MainViewController {
                 self.webLoadNSBGData()
                 return
             }
+
+            BannerManager.shared.clear(.dexcom)
 
             // If Dex data is old, load from NS instead
             let latestDate = data[0].date
@@ -59,7 +61,8 @@ extension MainViewController {
     // NS BG Data Web call
     func webLoadNSBGData(dexData: [ShareGlucoseData] = []) {
         // This kicks it out in the instance where dexcom fails but they aren't using NS &&
-        if !IsNightscoutEnabled() {
+        if !IsNightscoutEnabled(), !HubBundle.shared.hasCurrent(.entries) {
+            BannerManager.shared.clear(.nightscout)
             Storage.shared.lastBGChecked.value = Date()
             return
         }
@@ -72,9 +75,10 @@ extension MainViewController {
         // Exclude 'cal' entries
         parameters["find[type][$ne]"] = "cal"
 
-        NightscoutUtils.executeRequest(eventType: .sgv, parameters: parameters) { (result: Result<[ShareGlucoseData], Error>) in
+        NightscoutUtils.executeRequest(eventType: .sgv, parameters: parameters, hubPart: .entries) { (result: Result<[ShareGlucoseData], Error>) in
             switch result {
             case let .success(entriesResponse):
+                BannerManager.shared.clear(.nightscout)
                 var nsData = entriesResponse
                 DispatchQueue.main.async {
                     // transform NS data to look like Dex data
@@ -103,6 +107,7 @@ extension MainViewController {
                 }
             case let .failure(error):
                 LogManager.shared.log(category: .nightscout, message: "Failed to fetch bg data: \(error)", limitIdentifier: "Failed to fetch bg data")
+                BannerManager.shared.reportNightscoutFetchFailure(error)
                 DispatchQueue.main.async {
                     TaskScheduler.shared.rescheduleTask(
                         id: .fetchBG,
@@ -274,6 +279,7 @@ extension MainViewController {
 
             self.updateBGGraph()
             self.updateStats()
+            self.updateCGMSensorState()
 
             let latestEntryIndex = entries.count - 1
             let latestBG = entries[latestEntryIndex].sgv
@@ -323,7 +329,7 @@ extension MainViewController {
             #endif
 
             // Update contact
-            if Storage.shared.contactEnabled.value {
+            if Storage.shared.contactEnabled.value, !HubClient.shared.isHubMode {
                 self.contactImageUpdater
                     .updateContactImage(
                         bgValue: Observable.shared.bgText.value,

@@ -2,7 +2,6 @@
 // MainViewController.swift
 
 import AVFAudio
-import Charts
 import Combine
 import CoreBluetooth
 import EventKit
@@ -23,7 +22,7 @@ private struct APNSCredentialSnapshot: Equatable {
     let lfKeyId: String
 }
 
-class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificationCenterDelegate {
+class MainViewController: UIViewController, UNUserNotificationCenterDelegate {
     /// The single, long-lived MainViewController that owns the app's data
     /// pipeline (scheduleAllTasks). Held strongly so it stays alive — and the
     /// engine keeps running — regardless of which tabs are visible or whether
@@ -41,8 +40,6 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         vc.loadViewIfNeeded()
     }
 
-    var BGChart: LineChartView!
-    var BGChartFull: LineChartView!
     var statsDisplayModel = StatsDisplayModel()
 
     /// The hosting controller's view — hidden during loading / first-time setup.
@@ -90,6 +87,10 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     var overrideGraphData: [DataStructs.overrideStruct] = []
     var tempTargetGraphData: [DataStructs.tempTargetStruct] = []
     var predictionData: [ShareGlucoseData] = []
+    var ztPredictionData: [ShareGlucoseData] = []
+    var iobPredictionData: [ShareGlucoseData] = []
+    var cobPredictionData: [ShareGlucoseData] = []
+    var uamPredictionData: [ShareGlucoseData] = []
     var openAPSPredBGs: [String: [Double]]?
     var openAPSPredUpdatedTime: TimeInterval?
     var bgCheckData: [ShareGlucoseData] = []
@@ -97,13 +98,14 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     var resumeGraphData: [DataStructs.timestampOnlyStruct] = []
     var sensorStartGraphData: [DataStructs.timestampOnlyStruct] = []
     var noteGraphData: [DataStructs.noteStruct] = []
-    var chartData = LineChartData()
+    var cgmSensorStates: [CGMSensorState] = []
     var deviceBatteryData: [DataStructs.batteryStruct] = []
     var lastCalDate: Double = 0
     var latestLoopStatusString = ""
     var latestCOB: CarbMetric?
     var latestBasal = ""
-    var latestPumpVolume: Double = 50.0
+    var latestPumpVolume: Double?
+    var latestPumpBatteryDate: Date?
     var latestIOB: InsulinMetric?
     var lastOverrideStartTime: TimeInterval = 0
     var lastOverrideEndTime: TimeInterval = 0
@@ -127,11 +129,11 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     // Stores the timestamp of the last BG value that was spoken.
     var lastSpokenBGDate: TimeInterval = 0
 
-    var autoScrollPauseUntil: Date?
-
     var IsNotLooping = false
 
     let contactImageUpdater = ContactImageUpdater()
+
+    let chartModel = BGChartModel()
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -150,17 +152,10 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     private func setupUI() {
         view.backgroundColor = .systemBackground
 
-        BGChart = LineChartView()
-        BGChart.backgroundColor = .systemBackground
-
-        BGChartFull = LineChartView()
-        BGChartFull.backgroundColor = .systemBackground
-
         infoManager = InfoManager()
 
         let mainView = MainHomeView(
-            bgChart: BGChart,
-            bgChartFull: BGChartFull,
+            chartModel: chartModel,
             infoManager: infoManager,
             statsModel: statsDisplayModel,
             onRefresh: { [weak self] in self?.refresh() },
@@ -206,16 +201,10 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         // Synchronize info types to ensure arrays are the correct size
         synchronizeInfoTypes()
 
-        let shareUserName = Storage.shared.shareUserName.value
-        let sharePassword = Storage.shared.sharePassword.value
-        let shareServer = Storage.shared.shareServer.value == "US" ?KnownShareServers.US.rawValue : KnownShareServers.NON_US.rawValue
-        dexShare = ShareClient(username: shareUserName, password: sharePassword, shareServer: shareServer)
+        configureDexShareClient()
 
         // setup show/hide graphs (first-time setup check)
         updateGraphVisibility()
-
-        BGChart.delegate = self
-        BGChartFull.delegate = self
 
         // Apply initial appearance mode
         updateAppearance(Storage.shared.appearanceMode.value)
@@ -228,10 +217,12 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         // when runMigrationsIfNeeded() is called. This catches migrations deferred by a
         // background BGAppRefreshTask launch in Before-First-Unlock state.
         notificationCenter.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
-        // Posted by AppDelegate after Storage.reloadAll has refreshed every StorageValue
-        // following a BFU launch. If we're alive when this fires, our scheduled tasks
-        // were set up with BFU defaults (url='') and need to be redone.
+        // Posted by AppDelegate after BFU recovery. Vestigial with the readiness gate
+        // (this controller is built only after storage is ready, so it never fires
+        // while we're alive); retained one release as a safety net.
         notificationCenter.addObserver(self, selector: #selector(handleBFUReloadCompleted), name: .bfuReloadCompleted, object: nil)
+        // A remote meal edit/delete changes the carb marks on the chart, whichever screen sent it.
+        notificationCenter.addObserver(self, selector: #selector(handleRemoteMealCommandDidComplete), name: .remoteMealCommandDidComplete, object: nil)
 
         #if !targetEnvironment(macCatalyst)
             notificationCenter.addObserver(self, selector: #selector(navigateOnLAForeground), name: .liveActivityDidForeground, object: nil)
@@ -245,6 +236,11 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
 
         // setup display for NS vs Dex
         showHideNSDetails()
+
+        DeviceStatusHistory.shared.onChange = { [weak self] in
+            self?.chartModel.rebuild()
+        }
+        DeviceStatusHistory.shared.start()
 
         scheduleAllTasks()
         setupNightscoutSocket()
@@ -295,6 +291,7 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
             .sink { [weak self] _ in
                 self?.updateBGGraphSettings()
                 self?.updateBGGraph()
+                LiveActivityManager.shared.refreshFromCurrentState(reason: "range mode changed")
             }
             .store(in: &cancellables)
 
@@ -333,19 +330,18 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
             }
             .store(in: &cancellables)
 
-        Storage.shared.shareUserName.$value
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.checkAndShowImportButtonIfNeeded()
-            }
-            .store(in: &cancellables)
-
-        Storage.shared.sharePassword.$value
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.checkAndShowImportButtonIfNeeded()
-            }
-            .store(in: &cancellables)
+        // ShareClient captures the credentials at init, so it's rebuilt on any change.
+        Publishers.MergeMany(
+            Storage.shared.shareUserName.$value.map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.sharePassword.$value.map { _ in () }.eraseToAnyPublisher(),
+            Storage.shared.shareServer.$value.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in
+            self?.configureDexShareClient()
+            self?.checkAndShowImportButtonIfNeeded()
+        }
+        .store(in: &cancellables)
 
         Publishers.CombineLatest4(
             Storage.shared.remoteApnsKey.$value,
@@ -419,6 +415,14 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         }
 
         checkAndShowImportButtonIfNeeded()
+    }
+
+    /// Builds the Dexcom Share client from the stored credentials.
+    private func configureDexShareClient() {
+        let shareUserName = Storage.shared.shareUserName.value
+        let sharePassword = Storage.shared.sharePassword.value
+        let shareServer = Storage.shared.shareServer.value == "US" ? KnownShareServers.US.rawValue : KnownShareServers.NON_US.rawValue
+        dexShare = ShareClient(username: shareUserName, password: sharePassword, shareServer: shareServer)
     }
 
     // MARK: - Loading Overlay
@@ -565,29 +569,6 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     @objc func refresh() {
         LogManager.shared.log(category: .general, message: "Refreshing")
 
-        // Clear prediction for both Loop or OpenAPS
-
-        // Check if Loop prediction data exists and clear it if necessary
-        if !predictionData.isEmpty {
-            predictionData.removeAll()
-            updatePredictionGraph()
-        }
-
-        // Check if OpenAPS prediction data exists and clear it if necessary
-        let openAPSDataIndices = [12, 13, 14, 15]
-        for dataIndex in openAPSDataIndices {
-            let mainChart = BGChart.lineData!.dataSets[dataIndex] as! LineChartDataSet
-            let smallChart = BGChartFull.lineData!.dataSets[dataIndex] as! LineChartDataSet
-            if !mainChart.entries.isEmpty || !smallChart.entries.isEmpty {
-                updatePredictionGraphGeneric(
-                    dataIndex: dataIndex,
-                    predictionData: [],
-                    chartLabel: "",
-                    color: UIColor.systemGray
-                )
-            }
-        }
-
         Observable.shared.minAgoText.value = "Refreshing"
         scheduleAllTasks()
         NightscoutSocketManager.shared.connectIfNeeded()
@@ -608,22 +589,51 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     }
 
     @objc func appMovedToBackground() {
+        LogManager.shared.log(
+            category: .general,
+            message: "App moved to background (refreshType=\(Storage.shared.backgroundRefreshType.value.rawValue), lowPowerMode=\(ProcessInfo.processInfo.isLowPowerModeEnabled), backgroundRefreshStatus=\(Self.describe(UIApplication.shared.backgroundRefreshStatus)), \(ExitDiagnostics.memoryDescription()))"
+        )
+
         // Allow screen to turn off
         UIApplication.shared.isIdleTimerDisabled = false
 
         // We want to always come back to the home screen
         Observable.shared.selectedTabIndex.value = 0
 
-        if Storage.shared.backgroundRefreshType.value == .silentTune {
+        startBackgroundKeepAlive()
+
+        NightscoutSocketManager.shared.disconnect()
+        HubBundle.shared.stopListening()
+    }
+
+    /// Starts what the mode in effect uses in the background: the Silent Tune and the
+    /// background refresh that revives it, the background refresh that checks the hub
+    /// in Hub mode, and the background alerts.
+    func startBackgroundKeepAlive() {
+        let mode = BackgroundRefreshType.inEffect
+        if mode == .silentTune {
             backgroundTask.startBackgroundTask()
+        }
+
+        if mode == .silentTune || Storage.shared.backgroundRefreshType.value == .hub {
             BackgroundRefreshManager.shared.scheduleRefresh()
         }
 
-        if Storage.shared.backgroundRefreshType.value != .none {
+        if mode.keepsAppRunning {
             BackgroundAlertManager.shared.startBackgroundAlert()
         }
+    }
 
-        NightscoutSocketManager.shared.disconnect()
+    /// The mode in effect changed while the app may be in the background (the hub
+    /// stopped driving the alarms, or Hub mode ended): in the background, starts the
+    /// Silent Tune unless it already plays.
+    func backgroundModeChanged() {
+        guard UIApplication.shared.applicationState == .background,
+              BackgroundRefreshType.inEffect.keepsAppRunning,
+              !backgroundTask.isPlaying
+        else { return }
+        LogManager.shared.log(category: .general, message: "Background refresh mode in effect is now \(BackgroundRefreshType.inEffect.rawValue); starting its keep-alive")
+        startBackgroundKeepAlive()
     }
 
     // Migrations must only run when UserDefaults is accessible (i.e. after first unlock).
@@ -645,12 +655,6 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         //      number so fresh installs skip every migration.
         //   2. Update any other StorageValue defaults in Storage.swift that this new step
         //      mutates, so a fresh install ends up in the same state as a migrated user.
-
-        // Step 1: Released in v3.0.0 (2025-07-07). Can be removed after 2026-07-07.
-        if Storage.shared.migrationStep.value < 1 {
-            Storage.shared.migrateStep1()
-            Storage.shared.migrationStep.value = 1
-        }
 
         // Step 2: Released in v3.1.0 (2025-07-21). Can be removed after 2026-07-21.
         if Storage.shared.migrationStep.value < 2 {
@@ -697,6 +701,11 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
             Storage.shared.migrateStep9()
             Storage.shared.migrationStep.value = 9
         }
+
+        if Storage.shared.migrationStep.value < 10 {
+            Storage.shared.migrateStep10()
+            Storage.shared.migrationStep.value = 10
+        }
     }
 
     @objc func appDidBecomeActive() {
@@ -704,6 +713,16 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         // runMigrationsIfNeeded() will always pass. Catches the case where viewDidLoad
         // ran during a BGAppRefreshTask background launch and deferred migrations.
         runMigrationsIfNeeded()
+        HubBundle.shared.startListening()
+        Task {
+            await HubClient.shared.readNotificationPermission()
+            await HubClient.shared.sync()
+            await HubWatchdog.check()
+        }
+    }
+
+    @objc func handleRemoteMealCommandDidComplete() {
+        TaskScheduler.shared.rescheduleTask(id: .treatments, to: Date())
     }
 
     @objc func handleBFUReloadCompleted() {
@@ -718,18 +737,32 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         scheduleAllTasks()
     }
 
+    private static func describe(_ status: UIBackgroundRefreshStatus) -> String {
+        switch status {
+        case .available: "available"
+        case .denied: "denied"
+        case .restricted: "restricted"
+        @unknown default: "unknown"
+        }
+    }
+
     @objc func appCameToForeground() {
-        // BFU recovery (Storage.reloadAll) is driven by AppDelegate; this controller
-        // reacts via .bfuReloadCompleted in handleBFUReloadCompleted() above.
+        LogManager.shared.log(category: .general, message: "App came to foreground")
+
+        // BFU recovery (StorageReadiness.recover) is driven by AppDelegate before this
+        // controller exists (the readiness gate), so handleBFUReloadCompleted() above
+        // is a vestigial no-op in the gated flow.
 
         // reset screenlock state if needed
         UIApplication.shared.isIdleTimerDisabled = Storage.shared.screenlockSwitchState.value
 
-        if Storage.shared.backgroundRefreshType.value == .silentTune {
+        // Hub mode runs the Silent Tune while the hub does not drive the alarms.
+        let selected = Storage.shared.backgroundRefreshType.value
+        if selected == .silentTune || selected == .hub {
             backgroundTask.stopBackgroundTask()
         }
 
-        if Storage.shared.backgroundRefreshType.value != .none {
+        if selected.keepsAppRunning || selected == .hub {
             BackgroundAlertManager.shared.stopBackgroundAlert()
         }
 
@@ -813,7 +846,11 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         }
 
         #if !targetEnvironment(macCatalyst)
-            LiveActivityManager.shared.startFromCurrentState()
+            // Creation at launch belongs to didBecomeActive; this covers
+            // returning to the tab while the app is already active.
+            if UIApplication.shared.applicationState == .active {
+                LiveActivityManager.shared.startFromCurrentState()
+            }
         #endif
     }
 
@@ -829,6 +866,9 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     }
 
     func updateBadge(val: Int) {
+        if HubClient.shared.drivesBadge, Storage.shared.appBadge.value {
+            return
+        }
         if Storage.shared.appBadge.value {
             let latestBG = String(val)
             UIApplication.shared.applicationIconBadgeNumber = Int(Localizer.removePeriodAndCommaForBadge(Localizer.toDisplayUnits(latestBG))) ?? val
@@ -955,22 +995,8 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         eventTitle = eventTitle.replacingOccurrences(of: "%COB%", with: latestCOB?.formattedValue() ?? "0")
         eventTitle = eventTitle.replacingOccurrences(of: "%BASAL%", with: basal)
 
-        // Delete Events from last 2 hours and 2 hours in future
-        let deleteStartDate = Date().addingTimeInterval(-60 * 60 * 2)
-        let deleteEndDate = Date().addingTimeInterval(60 * 60 * 2)
         // guard solves for some ios upgrades removing the calendar
-        guard let deleteCalendar = store.calendar(withIdentifier: Storage.shared.calendarIdentifier.value) as? EKCalendar else { return }
-        let predicate2 = store.predicateForEvents(withStart: deleteStartDate, end: deleteEndDate, calendars: [deleteCalendar])
-        let eVDelete = store.events(matching: predicate2) as [EKEvent]?
-        if eVDelete != nil {
-            for i in eVDelete! {
-                do {
-                    try store.remove(i, span: EKSpan.thisEvent, commit: true)
-                } catch {
-                    LogManager.shared.log(category: .calendar, message: "Failed to remove calendar event: \(error.localizedDescription)")
-                }
-            }
-        }
+        guard removeCalendarEvents() else { return }
 
         // Write New Event
         let event = EKEvent(eventStore: store)
@@ -989,17 +1015,28 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
         }
     }
 
-    func userNotificationCenter(_: UNUserNotificationCenter, didReceive _: UNNotificationResponse, withCompletionHandler _: @escaping () -> Void) {}
-
-    // User has scrolled the chart
-    func chartTranslated(_: ChartViewBase, dX _: CGFloat, dY _: CGFloat) {
-        let isViewingLatestData = abs(BGChart.highestVisibleX - BGChart.chartXMax) < 0.001
-        if isViewingLatestData {
-            autoScrollPauseUntil = nil // User is back at the latest data, allow auto-scrolling
-        } else {
-            autoScrollPauseUntil = Date().addingTimeInterval(5 * 60) // User is viewing historical data, pause auto-scrolling
+    /// Deletes the events from 2 hours ago to 2 hours ahead on the chosen calendar.
+    /// False when that calendar no longer exists.
+    @discardableResult
+    func removeCalendarEvents() -> Bool {
+        let deleteStartDate = Date().addingTimeInterval(-60 * 60 * 2)
+        let deleteEndDate = Date().addingTimeInterval(60 * 60 * 2)
+        guard let deleteCalendar = store.calendar(withIdentifier: Storage.shared.calendarIdentifier.value) else { return false }
+        let predicate2 = store.predicateForEvents(withStart: deleteStartDate, end: deleteEndDate, calendars: [deleteCalendar])
+        let eVDelete = store.events(matching: predicate2) as [EKEvent]?
+        if eVDelete != nil {
+            for i in eVDelete! {
+                do {
+                    try store.remove(i, span: EKSpan.thisEvent, commit: true)
+                } catch {
+                    LogManager.shared.log(category: .calendar, message: "Failed to remove calendar event: \(error.localizedDescription)")
+                }
+            }
         }
+        return true
     }
+
+    func userNotificationCenter(_: UNUserNotificationCenter, didReceive _: UNNotificationResponse, withCompletionHandler _: @escaping () -> Void) {}
 
     func calculateMaxBgGraphValue() -> Float {
         return max(Float(topBG), Float(topPredictionBG))
@@ -1042,36 +1079,23 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
     }
 
     private func synchronizeInfoTypes() {
-        var sortArray = Storage.shared.infoSort.value
-        var visibleArray = Storage.shared.infoVisible.value
+        // Safety net: fold any leftover legacy infoSort/infoVisible into
+        // infoDisplayItems for users whose migrationStep predates that key.
+        Storage.shared.migrateInfoDisplayItems()
 
-        // Current valid indices based on InfoType
-        let currentValidIndices = InfoType.allCases.map { $0.rawValue }
+        var items = Storage.shared.infoDisplayItems.value
 
-        // Add missing indices to sortArray
-        for index in currentValidIndices {
-            if !sortArray.contains(index) {
-                sortArray.append(index)
-            }
+        // Drop items whose InfoType no longer exists.
+        let validTypes = Set(InfoType.allCases)
+        items.removeAll { !validTypes.contains($0.type) }
+
+        // Append any newly added InfoType.
+        let present = Set(items.map(\.type))
+        for type in InfoType.allCases where !present.contains(type) {
+            items.append(InfoDisplayItem(type: type, isVisible: type.defaultVisible, coloring: InfoColoring()))
         }
 
-        // Remove deprecated indices
-        sortArray = sortArray.filter { currentValidIndices.contains($0) }
-
-        // Ensure visibleArray is updated with new entries
-        if visibleArray.count < currentValidIndices.count {
-            for i in visibleArray.count ..< currentValidIndices.count {
-                visibleArray.append(InfoType(rawValue: i)?.defaultVisible ?? false)
-            }
-        }
-
-        // Trim excess elements if there are more than needed
-        if visibleArray.count > currentValidIndices.count {
-            visibleArray = Array(visibleArray.prefix(currentValidIndices.count))
-        }
-
-        Storage.shared.infoSort.value = sortArray
-        Storage.shared.infoVisible.value = visibleArray
+        Storage.shared.infoDisplayItems.value = items
     }
 
     // MARK: - First Time Setup
@@ -1273,7 +1297,7 @@ class MainViewController: UIViewController, ChartViewDelegate, UNUserNotificatio
 extension MainViewController: AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_: AVSpeechSynthesizer, didFinish _: AVSpeechUtterance) {
         let appState = UIApplication.shared.applicationState
-        let isSilentTuneMode = Storage.shared.backgroundRefreshType.value == .silentTune
+        let isSilentTuneMode = BackgroundRefreshType.inEffect == .silentTune
 
         if isSilentTuneMode, appState == .background {
             LogManager.shared.log(category: .general, message: "Silent tune active in background; not deactivating session.", isDebug: true)

@@ -35,13 +35,16 @@ class NightscoutSocketManager {
     // MARK: - Public API
 
     func connectIfNeeded() {
-        guard Storage.shared.webSocketEnabled.value else {
+        // In Hub mode the hub follows Nightscout and the app long-polls the hub.
+        guard Storage.shared.webSocketEnabled.value, !HubClient.shared.isHubMode else {
             disconnect()
             return
         }
 
-        let url = Storage.shared.url.value
-        let token = Storage.shared.token.value
+        // Sanitize defensively: values saved before this fix may still hold a stray
+        // whitespace/control char that crashes Socket.IO's URL builder on iOS 26.
+        let url = NightscoutUtils.sanitizeConnectionInput(Storage.shared.url.value)
+        let token = NightscoutUtils.sanitizeConnectionInput(Storage.shared.token.value)
 
         guard !url.isEmpty else {
             disconnect()
